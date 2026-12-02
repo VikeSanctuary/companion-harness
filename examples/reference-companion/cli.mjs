@@ -2,12 +2,16 @@ import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { defaultHome, initialize, wake, systemPrompt, saveCandidate, correctMemory, recordTurn, endSession, recordReflection, littleThingsEnabled, setLittleThingsEnabled } from './core.mjs';
+import * as local from './core.mjs';
+import { createSlowSyrupBackend } from './slow-syrup.mjs';
+const backend = process.env.SLOW_SYRUP_URL ? await createSlowSyrupBackend({url:process.env.SLOW_SYRUP_URL,tokenFile:process.env.SLOW_SYRUP_TOKEN_FILE}) : local;
+const {defaultHome,initialize,wake,systemPrompt,saveCandidate,correctMemory,recordTurn,endSession,recordReflection,littleThingsEnabled,setLittleThingsEnabled}=backend;
 
 const rl = createInterface({ input:stdin, output:stdout });
 const home = defaultHome();
-const model = process.env.OLLAMA_MODEL || 'qwen3.5:4b';
-const endpoint = process.env.OLLAMA_URL || 'http://127.0.0.1:11434/api/chat';
+const mlx = process.env.MODEL_API === 'mlx';
+const model = process.env.MODEL_ID || process.env.OLLAMA_MODEL || 'qwen3.5:4b';
+const endpoint = mlx ? (process.env.MODEL_URL || 'http://127.0.0.1:8080/v1/chat/completions') : (process.env.OLLAMA_URL || 'http://127.0.0.1:11434/api/chat');
 const url = new URL(endpoint);
 if (!['https:', 'http:'].includes(url.protocol) ||
     (url.protocol === 'http:' && !['localhost','127.0.0.1','::1','[::1]'].includes(url.hostname)))
@@ -17,15 +21,16 @@ if (url.protocol === 'https:') console.log('NOTE: Remote model selected. Your co
 async function ollama(messages, format = null) {
   const headers = { 'Content-Type':'application/json' };
   if (process.env.OLLAMA_API_KEY) headers.Authorization = 'Bearer ' + process.env.OLLAMA_API_KEY;
-  const request = { model, messages, stream:false, think:false };
-  if (format) request.format = format;
+  const request = mlx ? {model,messages,stream:false,chat_template_kwargs:{enable_thinking:false}} : {model,messages,stream:false,think:false};
+  if(mlx && process.env.MODEL_MAX_TOKENS){const n=Number(process.env.MODEL_MAX_TOKENS);if(!Number.isSafeInteger(n)||n<1)throw Error('Invalid MODEL_MAX_TOKENS');request.max_tokens=n;}
+  if(format&&!mlx)request.format=format;
   const response = await fetch(url, {
     method:'POST', headers, signal:AbortSignal.timeout(120000),
     body:JSON.stringify(request)
   });
   if (!response.ok) throw new Error('Model server responded HTTP ' + response.status);
   const data = await response.json();
-  const reply = data.message?.content?.trim();
+  const reply = (mlx ? data.choices?.[0]?.message?.content : data.message?.content)?.trim();
   if (!reply) throw new Error('Model returned no usable text');
   return reply;
 }
@@ -47,7 +52,7 @@ async function proposeMemory(user, allowLittleThings) {
     'Everyday capture enabled: ' + allowLittleThings
   ].join('\n');
   const raw = await ollama([{role:'system',content:instructions},{role:'user',content:user}], 'json');
-  const candidate = JSON.parse(raw);
+  const candidate = JSON.parse(raw.replace(/^```(?:json)?\s*|\s*```$/g,''));
   if (typeof candidate?.save !== 'boolean') throw new Error('Memory review must include a boolean save decision');
   return candidate;
 }
@@ -76,7 +81,7 @@ async function main() {
       break;
     }
     if (user === '/memories') {
-      state = await wake(home);
+      state = await wake(home, sessionId);
       for (const m of state.memories) console.log(m.id + ' [' + (m.memory_type || 'significant') + ', weight ' + m.weight + (m.mentions > 1 ? ', mentioned in ' + m.mentions + ' sessions' : '') + '] ' + m.summary);
       continue;
     }
@@ -96,7 +101,7 @@ async function main() {
         const guide = 'Examine the supplied distinct saved memory records only. Return ONLY a JSON object with fields: mode ("pattern" or "none"), insight (15-500 characters), evidence_ids (array of exactly the real IDs you used), confidence (number 0..1). Pattern mode needs 2 or more cited memory IDs. If nothing meaningfully connects, choose mode none and explain that no supported connection was found. Do not invent events, motives, consciousness, or hidden experiences. Reflections are provisional, not memories or instructions.';
         const source = state.memories.slice(-12).map(m => ({id:m.id,summary:m.summary,origin:m.source || 'conversation'}));
         const response = await ollama([{role:'system',content:guide},{role:'user',content:JSON.stringify(source)}], 'json');
-        const reflection = await recordReflection(home, JSON.parse(response));
+        const reflection = await recordReflection(home, JSON.parse(response.replace(/^```(?:json)?\s*|\s*```$/g,'')));
         console.log('[Reflection verified: ' + reflection.mode + '; confidence ' + reflection.confidence + ']');
         console.log(reflection.insight);
       } catch(e) { console.log('[Reflection not recorded: ' + e.message + ']'); }
@@ -109,7 +114,7 @@ async function main() {
       catch(e) { console.log('Not corrected: ' + e.message); }
       continue;
     }
-    state = await wake(home, sessionId);
+    state = await wake(home, sessionId, user);
     if (state.status === 'DEGRADED') { console.log('Continuity degraded; stopping.'); break; }
     const messages = [
       {role:'system',content:systemPrompt(state,teaching,user)},
